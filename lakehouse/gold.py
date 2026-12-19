@@ -16,8 +16,10 @@ DIMENSIONS = {
     "dealer": ("dealers", "dealer_code", "dealer_name region city state"),
     "defect": ("defects", "defect_code", "defect_category severity defect_description"),
 }
-FACTS = ("production", "sales")
-
+FACTS = {
+    "production": {"vehicle": "vin", "plant": "plant_code", "defect": "primary_defect_code"},
+    "sales": {"vehicle": "vin", "dealer": "dealer_code"},
+}
 
 GOLD = {"dim_date": HEADERS["calendar"]}
 for kind, (_, code, attributes) in DIMENSIONS.items():
@@ -29,29 +31,29 @@ GOLD["fact_sales"] = ("invoice_id invoice_line_no vin date_key vehicle_key deale
 
 
 def surrogate(kind, code):
-    return sha256(f"{kind}:{code}".encode()).hexdigest()[: 24]
+    return sha256(f"{kind}:{code}".encode()).hexdigest()[:24]
 
 
 def dimensions(state):
-    date_fields = HEADERS["calendar"].split()
-    dates = [{field: row[field] for field in date_fields} for row in state["calendar"]]
-    tables = {"dim_date": dates}
+    tables = {"dim_date": [select_fields(row, GOLD["dim_date"]) for row in state["calendar"]]}
     lookup = {"date": {row["full_date"]: row["date_key"] for row in tables["dim_date"]}}
-    catalog = {row["model_code"]: row for row in state["models"]}
+    models = {row["model_code"]: row for row in state["models"]}
     codes = {row["primary_defect_code"] for row in state["production"] if row["primary_defect_code"]}
-    defects = [dict(defect_code=code, defect_category=None,
-                    defect_description="No Defect" if code == "NONE" else None)
+    defects = [{"defect_code": code, "defect_description": "No Defect" if code == "NONE" else None}
                for code in sorted(codes | {"NONE"})]
+
     for kind, (source, code, attributes) in DIMENSIONS.items():
         primary = kind + "_key"
         unknown = dict.fromkeys(attributes.split())
         unknown.update({primary: "0", code: "Unknown"})
-        members, lookup[kind] = [unknown], {}
-        for row in defects if kind == "defect" else state[source]:
+        members = [unknown]
+        lookup[kind] = {}
+        rows = defects if kind == "defect" else state[source]
+        for row in rows:
             value = row[code]
-            member = {field: row.get(field) for field in attributes.split()}
+            member = select_fields(row, attributes)
             if kind == "vehicle":
-                model = catalog.get(row["model_code"], {})
+                model = models.get(row["model_code"], {})
                 member.update(model_name=model.get("model_name", "Unknown"), body_type=model.get("body_type"))
             identifier = "1" if kind == "defect" and value == "NONE" else surrogate(kind, value)
             lookup[kind][value] = identifier
@@ -60,51 +62,72 @@ def dimensions(state):
     return tables, lookup
 
 
-def build(state, previous, affected):
-    """Refresh dimensions and rebuild facts only for vehicles affected by this batch."""
-    tables, lookup = dimensions(state)
-    affected_vins = set(affected)
-    # Revisit unresolved master keys even if the next batch has no transaction change.
-    for fact in previous.get("fact_production", []) + previous.get("fact_sales", []):
-        if any(fact.get(field) == "0" for field in ("plant_key", "vehicle_key", "dealer_key")):
-            affected_vins.add(fact["vin"])
-    for name in FACTS:
-        fact = "fact_" + name
-        tables[fact] = [row for row in previous.get(fact, []) if row["vin"] not in affected_vins]
-    completions = defaultdict(list)
-    for order in active(state, "production"):
-        vin = order["vin"]
-        if vin not in affected_vins:
-            continue
-        day = order["completion_date"]
-        completions[vin].append(day)
-        hours = None
-        if order["actual_completion"] and order["actual_start"]:
-            elapsed = timestamp(order["actual_completion"]) - timestamp(order["actual_start"])
-            hours = round(elapsed.total_seconds() / 3600, 4)
-        fact = {name: order[name] for name in ("production_order_id", "vin", "units_produced", "actual_hours",
-                                             "rework_hours", "defect_count", "first_pass_flag", "batch_id")}
-        fact.update(date_key=lookup["date"][day], cycle_hours=hours,
-                    vehicle_key=lookup["vehicle"].get(vin, "0"),
-                    plant_key=lookup["plant"].get(order["plant_code"], "0"),
-                    defect_key=lookup["defect"].get(order["primary_defect_code"], "0"))
-        tables["fact_production"].append(fact)
+def select_fields(row, fields):
+    return {field: row.get(field) for field in fields.split()}
+
+
+def production_fact(order, lookup):
+    hours = None
+    if order["actual_completion"] and order["actual_start"]:
+        elapsed = timestamp(order["actual_completion"]) - timestamp(order["actual_start"])
+        hours = round(elapsed.total_seconds() / 3600, 4)
+
+    fact = select_fields(order, GOLD["fact_production"])
+    fact.update(
+        date_key=lookup["date"][order["completion_date"]],
+        vehicle_key=lookup["vehicle"].get(order["vin"], "0"),
+        plant_key=lookup["plant"].get(order["plant_code"], "0"),
+        defect_key=lookup["defect"].get(order["primary_defect_code"], "0"),
+        cycle_hours=hours,
+    )
+    return fact
+
+
+def sales_facts(invoices, completions, lookup):
+    """Only the first positive sale per VIN gets a lead time. Returns do not count."""
     sold_vins = set()
-    for invoice in sorted(active(state, "sales"), key=lambda r: (r["invoice_date"], key("sales", r))):
-        vin, day = invoice["vin"], invoice["invoice_date"]
-        if vin not in affected_vins:
-            continue
+    for invoice in sorted(invoices, key=lambda row: (row["invoice_date"], key("sales", row))):
+        vin = invoice["vin"]
+        day = invoice["invoice_date"]
         lead_days = None
         if invoice["units_sold"] > 0 and vin not in sold_vins:
-            prior = [completion for completion in completions[vin] if completion <= day]
-            if prior:
-                lead_days = (day - max(prior)).days
+            last_completion = max((d for d in completions[vin] if d <= day), default=None)
+            if last_completion:
+                lead_days = (day - last_completion).days
             sold_vins.add(vin)
-        fact = {name: invoice[name] for name in ("invoice_id", "invoice_line_no", "vin", "currency",
-                                                "units_sold", "batch_id", *MONEY)}
-        fact.update(date_key=lookup["date"][day], vehicle_key=lookup["vehicle"].get(vin, "0"),
-                    dealer_key=lookup["dealer"].get(invoice["dealer_code"], "0"), lead_days=lead_days)
-        tables["fact_sales"].append(fact)
+
+        fact = select_fields(invoice, GOLD["fact_sales"])
+        fact.update(
+            date_key=lookup["date"][day],
+            vehicle_key=lookup["vehicle"].get(vin, "0"),
+            dealer_key=lookup["dealer"].get(invoice["dealer_code"], "0"),
+            lead_days=lead_days,
+        )
+        yield fact
+
+
+def build(state, previous, affected):
+    """Carry forward unchanged facts and rebuild the history of each affected VIN."""
+    tables, lookup = dimensions(state)
+    affected_vins = set(affected)
+    # Retry unresolved references when master data arrives late.
+    for rows in previous.values():
+        for row in rows:
+            if any(row.get(field) == "0" for field in ("plant_key", "vehicle_key", "dealer_key")):
+                affected_vins.add(row["vin"])
+
+    for name in FACTS:
+        table = "fact_" + name
+        tables[table] = [row for row in previous.get(table, []) if row["vin"] not in affected_vins]
+
+    completions = defaultdict(list)
+    for order in active(state, "production"):
+        if order["vin"] in affected_vins:
+            completions[order["vin"]].append(order["completion_date"])
+            tables["fact_production"].append(production_fact(order, lookup))
+
+    invoices = [row for row in active(state, "sales") if row["vin"] in affected_vins]
+    tables["fact_sales"].extend(sales_facts(invoices, completions, lookup))
     return tables
 
 
@@ -120,37 +143,34 @@ def totals(rows, dates=None):
 
 
 def verify(state, tables):
-    members = {}
-    for kind in ("date", *DIMENSIONS):
-        primary = kind + "_key"
-        rows = tables["dim_" + kind]
-        members[primary] = {row[primary] for row in rows}
-        require(len(members[primary]) == len(rows), "Duplicate dimension key")
+    dates = {row["date_key"]: row["full_date"] for row in tables["dim_date"]}
+    require(len(dates) == len(tables["dim_date"]), "Duplicate date key")
+
     by_code = {}
     for kind, (_, code, _) in DIMENSIONS.items():
         rows = tables["dim_" + kind]
-        by_code[kind] = {row[code]: row[kind + "_key"] for row in rows}
-        require(len(by_code[kind]) == len(rows), "Duplicate natural key")
-    for name in FACTS:
+        keys = {row[code]: row[kind + "_key"] for row in rows}
+        require(len(keys) == len(rows), "Duplicate natural key")
+        require(len(set(keys.values())) == len(rows), "Duplicate dimension key")
+        require(keys.get("Unknown") == "0", "Missing unknown member")
+        by_code[kind] = keys
+
+    for name, references in FACTS.items():
         source = {key(name, row): row for row in active(state, name)}
         facts = tables["fact_" + name]
-        require(len(facts) == len(source) and {key(name, r) for r in facts} == set(source), "Fact key drift")
-        for row in facts:
-            for field, values in members.items():
-                if field in row:
-                    require(row[field] in values, "Missing dimension key")
-            before = source[key(name, row)]
-            references = {"vehicle": before["vin"]}
-            if name == "production":
-                references.update(plant=before["plant_code"], defect=before["primary_defect_code"])
-            else:
-                references["dealer"] = before["dealer_code"]
-            for kind, code in references.items():
-                require(row[kind + "_key"] == by_code[kind].get(code, "0"), f"Wrong {kind} key")
-            require(all(row[field] == before[field] for field in row.keys() & before.keys()), "Measure drift")
-            day = before["completion_date" if name == "production" else "invoice_date"]
-            require(row["date_key"] == int(day.strftime("%Y%m%d")), "Fact date mismatch")
-    dates = {r["date_key"]: r["full_date"] for r in tables["dim_date"]}
+        require(len(facts) == len(source) and {key(name, row) for row in facts} == set(source), "Fact key drift")
+        date_field = "completion_date" if name == "production" else "invoice_date"
+        for fact in facts:
+            original = source[key(name, fact)]
+            for kind, field in references.items():
+                expected = by_code[kind].get(original[field], "0")
+                require(fact[kind + "_key"] == expected, f"Wrong {kind} key")
+            common = fact.keys() & original.keys()
+            require(all(fact[field] == original[field] for field in common), "Measure drift")
+            day = original[date_field]
+            require(dates.get(fact["date_key"]) == day and fact["date_key"] == int(day.strftime("%Y%m%d")),
+                    "Fact date mismatch")
+
     silver = totals(active(state, "sales"))
     gold = totals(tables["fact_sales"], dates)
     require(silver == gold, "Sales reconciliation failed")
@@ -176,7 +196,7 @@ def run_gold(store, batch, attempt, digest):
     require(identity == (batch, attempt, digest), "Silver attempt mismatch")
 
     state = read_tables(store, "silver", attempt, SILVER)
-    fact_schemas = {name: GOLD[name] for name in ("fact_sales", "fact_production")}
+    fact_schemas = {"fact_" + name: GOLD["fact_" + name] for name in FACTS}
     previous = previous_snapshot(store, batch, "gold", fact_schemas)
     tables = build(state, previous, audit["affected"])
     restored = persist(store, "gold", attempt, GOLD, tables)
