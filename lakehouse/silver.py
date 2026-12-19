@@ -1,45 +1,30 @@
-"""Apply one manifest in source-key order. Retain tombstones to prevent stale resurrection."""
+"""Clean Bronze rows, apply changes and publish the reconciled Silver snapshot."""
 import re
 from collections import Counter, defaultdict
-from datetime import date, datetime, timedelta, timezone
+from datetime import date
 from decimal import Decimal, InvalidOperation
 
-from .bronze import KEYS, HEADERS, CHANGES, sources, read_rows
+from lakehouse.bronze import BATCHES, CHANGES, HEADERS, KEYS, read_rows, sources
+from lakehouse.glue_common import (
+    MONEY, SILVER, active, job_inputs, key, persist, previous_snapshot, require, timestamp,
+)
+from lakehouse.storage import serialize
 
-IST = timezone(timedelta(hours=5, minutes=30))
-MONEY = ("gross_amount", "discount_amount", "net_sales_amount")
 QUALITY = ("defect_count", "rework_hours", "primary_defect_code", "first_pass_flag")
 
 
-def key(table, row):
-    return tuple(row[field] for field in KEYS[table])
-
-
-def require(valid, message):
-    if not valid:
-        raise ValueError(message)
-
-
-def timestamp(value):
-    require("T" in value or " " in value, "Missing time")
-    parsed = datetime.fromisoformat(value)
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=IST)
-    return parsed.astimezone(IST)
-
-
-def number(value):
+def parse_decimal(value):
     amount = Decimal(value)
     require(amount.is_finite() and abs(amount) < 10**16 and amount == amount.quantize(Decimal(".01")),
             "Invalid decimal precision")
     return amount.quantize(Decimal(".01"))
 
 
-def production(row, baseline):
+def normalize_production(row, baseline):
     if baseline:
         for field in ("planned_start", "planned_completion", "actual_start"):
             row[field] = timestamp(row[field]).isoformat()
-        row["standard_hours"] = number(row["standard_hours"])
+        row["standard_hours"] = parse_decimal(row["standard_hours"])
         require(row["standard_hours"] >= 0, "Negative standard hours")
         status = row["status"].upper()
         require(status in ("COMPLETED", "IN PROGRESS"), "Invalid status")
@@ -47,7 +32,7 @@ def production(row, baseline):
         row.update(dict.fromkeys(QUALITY))
         if status == "IN PROGRESS":
             require(not row["actual_completion"] and row["units_produced"] == 0, "Invalid open order")
-            row["actual_hours"] = number(row["actual_hours"]) if row["actual_hours"] else None
+            row["actual_hours"] = parse_decimal(row["actual_hours"]) if row["actual_hours"] else None
             require(row["actual_hours"] is None or row["actual_hours"] >= 0, "Negative hours")
             row.update(actual_completion=None, completion_date=None)
             return
@@ -57,12 +42,12 @@ def production(row, baseline):
     else:
         row["completion_date"] = date.fromisoformat(row["completion_date"])
         row.update(status="COMPLETED", actual_completion=None)
-        row["rework_hours"] = number(row["rework_hours"])
+        row["rework_hours"] = parse_decimal(row["rework_hours"])
         require(row["rework_hours"] >= 0 and row["defect_count"] >= 0, "Invalid quality values")
         require(row["first_pass_flag"] in (0, 1), "Invalid first pass")
         require((row["primary_defect_code"] == "NONE") == (row["defect_count"] == 0),
                 "Inconsistent primary defect")
-    row["actual_hours"] = number(row["actual_hours"])
+    row["actual_hours"] = parse_decimal(row["actual_hours"])
     require(row["actual_hours"] >= 0 and row["units_produced"] > 0, "Invalid completed order")
 
 
@@ -87,7 +72,7 @@ def normalize(batch, table, raw):
             row[column] = int(row[column])
             require(0 <= row[column] < 2**31, "Invalid " + column)
     if table == "production":
-        production(row, baseline)
+        normalize_production(row, baseline)
     elif table == "sales":
         if baseline:
             row["units_sold"] = row.pop("quantity")
@@ -97,27 +82,23 @@ def normalize(batch, table, raw):
         require(row["invoice_line_no"] > 0 and 0 < abs(row["units_sold"]) < 2**31, "Invalid quantity or line")
         require(row["currency"] == "INR", "Unsupported currency")
         for field in MONEY:
-            row[field] = number(row[field])
+            row[field] = parse_decimal(row[field])
             require(row[field] * row["units_sold"] >= 0, "Amount sign mismatch")
         require(row["gross_amount"] - row["discount_amount"] == row["net_sales_amount"], "Net mismatch")
     elif table == "calendar":
         day = date.fromisoformat(row["full_date"])
         require((row["date_key"], row["day"], row["month"], row["quarter"], row["year"], row["week"])
-                == (int(day.strftime("%Y%m%d")), day.day, day.month, (day.month-1)//3+1, day.year,
+                == (int(day.strftime("%Y%m%d")), day.day, day.month, (day.month - 1) // 3 + 1, day.year,
                     day.isocalendar().week), "Calendar mismatch")
         row["full_date"] = day
     operation = "INSERT" if baseline else raw["operation"].strip().upper()
     require(operation in ("INSERT", "UPDATE", "DELETE"), "Unknown CDC operation")
     changed = None if baseline else timestamp(raw["change_timestamp"]).isoformat(timespec="microseconds")
-    return dict(row, operation=operation, change_timestamp=changed, batch_id=batch, deleted=operation=="DELETE")
-
-
-def active(state, name):
-    return [row for row in state[name] if not row["deleted"]
-            and (name != "production" or row["status"] == "COMPLETED")]
+    return dict(row, operation=operation, change_timestamp=changed, batch_id=batch, deleted=operation == "DELETE")
 
 
 def merge(batch, files, previous):
+    """Apply the newest valid change per key and keep deletions for replay checks."""
     state = {table: {key(table, row): row for row in previous.get(table, [])} for table in KEYS}
     rejected, audit, affected = [], {}, set()
     for table, filename in sources(batch).items():
@@ -127,7 +108,7 @@ def merge(batch, files, previous):
 
         def reject(record, reason):
             counts["quarantined"] += 1
-            rejected.append(dict(file=filename, record=record, reason=reason, raw=rows[record-1]))
+            rejected.append(dict(file=filename, record=record, reason=reason, raw=rows[record - 1]))
 
         for record, raw in enumerate(rows, 1):
             try:
@@ -147,15 +128,15 @@ def merge(batch, files, previous):
             for _, index in versions[1:]:
                 reject(index, "Duplicate or superseded version")
             before = state[table].get(identity)
-            active = before and not before["deleted"]
-            completing = active and before.get("status") == "IN PROGRESS"
+            already_active = before and not before["deleted"]
+            completing = already_active and before.get("status") == "IN PROGRESS"
             if before and (row["change_timestamp"] or "") <= (before["change_timestamp"] or ""):
                 reject(record, "Stale change")
                 continue
-            if row["operation"] == "INSERT" and active and not completing:
+            if row["operation"] == "INSERT" and already_active and not completing:
                 reject(record, "Key already active")
                 continue
-            if row["operation"] != "INSERT" and not active:
+            if row["operation"] != "INSERT" and not already_active:
                 reject(record, "Missing active key")
                 continue
             if table == "production" and not before:
@@ -180,11 +161,53 @@ def merge(batch, files, previous):
         audit[table] = dict(counts, received=len(rows))
 
     missing = Counter()
-    for table, field, parent in (("vehicles","model_code","models"), ("production","plant_code","plants"),
-                                 ("sales","dealer_code","dealers"), ("production","vin","vehicles"),
-                                 ("sales","vin","vehicles")):
+    for table, field, parent in (("vehicles", "model_code", "models"), ("production", "plant_code", "plants"),
+                                 ("sales", "dealer_code", "dealers"), ("production", "vin", "vehicles"),
+                                 ("sales", "vin", "vehicles")):
         for row in state[table].values():
             if not row["deleted"] and (row[field],) not in state[parent]:
-                missing[table+"."+field] += 1
-    return ({name:list(records.values()) for name,records in state.items()},
+                missing[table + "." + field] += 1
+    return ({name: list(records.values()) for name, records in state.items()},
             dict(changes=audit, missing_references=dict(missing), affected=sorted(affected)), rejected)
+
+
+def reconcile(files, previous, state, audit, rejects, batch):
+    changes = audit["changes"]["production"]
+    if batch == "day1":
+        filename = sources(batch)["production"]
+        raw = read_rows(batch, "production", files[filename])
+        completed = sum(row["status"].strip().upper() == "COMPLETED" for row in raw)
+        excluded = sum(item["file"] == filename and item["raw"]["status"].strip().upper() == "COMPLETED"
+                       for item in rejects)
+        audit.update(raw_completed=completed, excluded_completed=excluded)
+        expected = completed - excluded
+    else:
+        expected = len(active(previous, "production")) + changes["INSERT"] - changes["DELETE"]
+    require(expected == len(active(state, "production")), "Completed order count mismatch")
+
+    sales = active(state, "sales")
+    prior_sales = len(active(previous, "sales")) if previous else 0
+    changes = audit["changes"]["sales"]
+    require(prior_sales + changes["INSERT"] - changes["DELETE"] == len(sales),
+            "Active invoice count mismatch")
+    audit.update(expected_completed=expected, prior_sales=prior_sales, active_sales=len(sales),
+                 net_inr=sum((row["net_sales_amount"] for row in sales), Decimal("0.00")),
+                 rows={name: len(rows) for name, rows in state.items()})
+
+
+def run_silver(store, batch, attempt, digest):
+    require(batch in BATCHES and re.fullmatch(batch + "/[0-9a-f]{32}", attempt), "Invalid attempt")
+    require(re.fullmatch("[0-9a-f]{64}", digest), "Invalid manifest checksum")
+    files = store.inputs(batch, digest)
+    previous = previous_snapshot(store, batch, "silver", SILVER)
+    state, audit, rejects = merge(batch, files, previous)
+    reconcile(files, previous, state, audit, rejects, batch)
+    audit.update(batch=batch, digest=digest, attempt=attempt)
+    persist(store, "silver", attempt, SILVER, state)
+    store.write(f"quarantine/{attempt}/rejects.json", serialize(rejects))
+    store.write(f"control/{attempt}/silver.json", serialize(audit))
+    print(batch, "silver", attempt, audit["changes"])
+
+
+if __name__ == "__main__":
+    run_silver(*job_inputs())
